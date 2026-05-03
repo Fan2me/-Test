@@ -50,13 +50,16 @@ class IIA(nn.Module):
         self.attention_w = AttentionWeight(channel)
 
     def forward(self, x):
-        x_f_permuted = x.permute(0, 3, 1, 2).contiguous()
-        x_f_attended = self.attention_h(x_f_permuted)
-        x_f = x_f_attended.permute(0, 2, 3, 1).contiguous()
-        x_t_permuted = x.permute(0, 2, 1, 3).contiguous()
-        x_t_attended = self.attention_w(x_t_permuted)
-        x_t = x_t_attended.permute(0, 2, 1, 3).contiguous()
-        return x + x_f + x_t
+        x_h_permuted = x.permute(0, 3, 1, 2).contiguous()
+        x_h_attended = self.attention_h(x_h_permuted)
+        x_h = x_h_attended.permute(0, 2, 3, 1).contiguous()
+
+        x_w_permuted = x.permute(0, 2, 1, 3).contiguous()
+        x_w_attended = self.attention_w(x_w_permuted)
+        x_w = x_w_attended.permute(0, 2, 1, 3).contiguous()
+
+        return x + x_h + x_w
+
 
 class Conformity(nn.Module):
     def __init__(self, in_channels, out_channels):
@@ -92,7 +95,6 @@ class CrossDimMambaBlock(nn.Module):
         B, C, F, T = x.shape
         x_freq_attn = x
         x_time_attn = x
-
         x_freq_in = rearrange(x_freq_attn, "b c f t -> (b t) f c")
         x_freq_in = self.mamba_proj(x_freq_in)
         x_freq_out = self.freq_mamba(x_freq_in)
@@ -117,8 +119,11 @@ class OctaveMaxPool(nn.Module):
         self.pitches_per_octave = pitches_per_octave
 
     def forward(self, x):
+        B, C, OP, T = x.shape
         O, P = self.octaves, self.pitches_per_octave
+
         x_reshaped = rearrange(x, "b c (o p) t -> b c o p t", o=O, p=P)
+
         tone_fused, idx = x_reshaped.max(dim=2)
         return tone_fused, idx
 
@@ -132,10 +137,14 @@ class OctaveMaxUnpool(nn.Module):
     def forward(self, tone_out, idx):
         B, C, P, T = tone_out.shape
         O = self.octaves
+
         idx = idx.unsqueeze(2)
         tone_out = tone_out.unsqueeze(2)
+
         restored = torch.zeros(B, C, O, P, T, device=tone_out.device)
+
         restored.scatter_(2, idx, tone_out)
+
         restored = rearrange(restored, "b c o p t -> b c (o p) t")
 
         return restored
@@ -185,6 +194,7 @@ class MambaNet(nn.Module):
         )
 
         self.up_pool2 = OctaveMaxUnpool()
+
         self.dec2_block = nn.Sequential(
             nn.Conv2d(C[1], C[0], kernel_size=5, padding=2),
             nn.BatchNorm2d(C[0]),
@@ -193,7 +203,7 @@ class MambaNet(nn.Module):
                 C[0],
             ),
         )
-        self.up_pool1 = nn.MaxUnpool2d(config.pool1_kernel)
+        self.up_pool1 = nn.MaxUnpool2d()
         self.dec1_block = nn.Sequential(
             nn.Conv2d(C[0], C[0], kernel_size=5, padding=2),
             nn.BatchNorm2d(C[0]),
@@ -219,21 +229,49 @@ class MambaNet(nn.Module):
             nn.AdaptiveAvgPool2d((1, None)),
         )
 
-    def forward(self, x):
+        self.oct_head = nn.Sequential(
+            nn.Linear(128, 64),
+            nn.Dropout(0.2),
+            nn.SiLU(),
+            nn.Linear(64, 64),
+        )
+        self.tone_head = nn.Sequential(
+            nn.Linear(128, 64),
+            nn.Dropout(0.2),
+            nn.SiLU(),
+            nn.Linear(64, 64),
+        )
+
+    def forward(self, x, return_middle_feat=False, pre_return=False):
+
         c1 = self.enc1_block(x)
         c1_pool, idx = self.pool1(c1)
+
         c2 = self.enc2_block(c1_pool)
         c2_pool, idx2 = self.pool2(c2)
+
         c3 = self.enc3_block(c2_pool)
+        if return_middle_feat:
+            _c3 = rearrange(c3, "b c f t -> b t c f").mean(dim=-1)
+            oct_feat = self.oct_head(_c3)
+            tone_feat = self.tone_head(_c3)
+        if pre_return:
+            return oct_feat, tone_feat
         silence_mask = self.no_melody_proj(c3).squeeze(1)
         u3 = self.dec3_block(c3)
         u3 = c2_pool + u3
-        u2 = self.up_pool2(u3, idx2) 
+
+        u2 = self.up_pool2(u3, idx2)
         u2 = c2 + u2
         u2 = self.dec2_block(u2)
-        u1 = self.up_pool1(u2, idx) 
+
+        u1 = self.up_pool1(u2, idx)
         u1 = c1 + u1
-        u1 = self.dec1_block(u1) 
-        fine_out = self.fine_proj(u1).squeeze(1) 
+        u1 = self.dec1_block(u1)
+
+        fine_out = self.fine_proj(u1).squeeze(1)
+
         final_output = torch.cat([silence_mask, fine_out], dim=1)
+        if return_middle_feat:
+            return final_output.softmax(dim=1), oct_feat, tone_feat
         return final_output.softmax(dim=1)
